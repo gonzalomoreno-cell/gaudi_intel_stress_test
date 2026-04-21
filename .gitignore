@@ -1,0 +1,18 @@
+# Local secrets — copy from .env.example (that file stays tracked; do not list it here)
+.env
+env.example
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+env/
+
+# Training outputs (see README --output_dir)
+outputs/
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/
