@@ -1,0 +1,12 @@
+# Install ONLY inside the Habana / Gaudi Docker image (Linux).
+# The image already ships PyTorch built for HPU: do not replace torch via pip unless Habana docs say so.
+#
+# Match optimum-habana to your image version (e.g. tag 1.21.0 on vault.habana.ai) —
+# see https://github.com/huggingface/optimum-habana/releases and Intel documentation.
+optimum-habana>=1.16.0,<2.0.0
+transformers>=4.40.0
+datasets>=2.14.0
+evaluate>=0.4.0
+accelerate>=0.27.0
+sentencepiece>=0.1.99
+protobuf>=3.20.0

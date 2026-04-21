@@ -1,0 +1,36 @@
+# Reference parameters for CLM training on Intel Gaudi (HPU) with Optimum Habana.
+# Pass the same values as CLI arguments to scripts/train_clm.py (see README).
+
+model:
+  model_name_or_path: distilgpt2
+  # tokenizer_name: null  # defaults to the model tokenizer
+  torch_dtype: auto  # auto | bfloat16 | float16 | float32
+
+data:
+  dataset_name: wikitext
+  dataset_config_name: wikitext-2-raw-v1
+  # Alternative: local files
+  # train_file: /path/to/train.txt
+  # validation_file: /path/to/valid.txt
+  validation_split_percentage: 5
+  block_size: 128
+  max_train_samples: null  # e.g. 2000 for a quick smoke test
+  max_eval_samples: null
+
+training:
+  output_dir: ./outputs/clm-wikitext
+  num_train_epochs: 1
+  per_device_train_batch_size: 4
+  per_device_eval_batch_size: 4
+  learning_rate: 5.0e-5
+  warmup_ratio: 0.1
+  logging_steps: 10
+  save_steps: 500
+  bf16: true
+  gradient_checkpointing: false
+
+# Typical Habana / Gaudi flags (GaudiTrainingArguments; exact CLI names: --use_habana, etc.)
+habana:
+  use_habana: true
+  use_lazy_mode: true
+  gaudi_config_name: Habana/gpt2  # adjust per model; see Hub "Habana/<arch>"
