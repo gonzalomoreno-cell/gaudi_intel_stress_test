@@ -88,19 +88,10 @@ The warning about running pip as root is expected inside Docker — ignore it.
 
 ## 6. Run the training
 
-The script accepts a JSON config file to avoid long command lines that break in some SSH terminals. Build it with short echo commands (run each line separately):
+The script accepts a JSON config file to avoid long command lines that break in SSH terminals. Create it with a single `python3` command (do not use `echo` — copy-pasting through SSH can insert invisible characters that break JSON parsing):
 
 ```bash
-echo '{"model_name_or_path":"distilgpt2",' > args.json
-echo '"dataset_name":"wikitext",' >> args.json
-echo '"dataset_config_name":"wikitext-2-raw-v1",' >> args.json
-echo '"output_dir":"./outputs/clm-wikitext",' >> args.json
-echo '"do_train":true,"do_eval":true,' >> args.json
-echo '"num_train_epochs":1,"per_device_train_batch_size":4,' >> args.json
-echo '"per_device_eval_batch_size":4,"bf16":true,' >> args.json
-echo '"gaudi_config_name":"Habana/gpt2","use_habana":true,' >> args.json
-echo '"use_lazy_mode":true,"max_train_samples":2000,' >> args.json
-echo '"overwrite_output_dir":true}' >> args.json
+python3 -c "import json; json.dump({'model_name_or_path':'distilgpt2','dataset_name':'wikitext','dataset_config_name':'wikitext-2-raw-v1','output_dir':'./outputs/clm-wikitext','do_train':True,'do_eval':True,'num_train_epochs':1,'per_device_train_batch_size':4,'per_device_eval_batch_size':4,'bf16':True,'gaudi_config_name':'Habana/gpt2','use_habana':True,'use_lazy_mode':True,'max_train_samples':2000,'overwrite_output_dir':True},open('args.json','w'),indent=2); print('OK')"
 ```
 
 ```bash
@@ -165,6 +156,7 @@ Available arguments:
 --output_dir           where to save results       (default: ./outputs/hpo)
 --gaudi_config_name    Habana/<arch> on the Hub    (default: Habana/gpt2)
 --hf_token             HF token for gated models
+--stress               extreme stress mode: large batches, grad accumulation, grad checkpointing
 ```
 
 ### Run the best config found
@@ -175,15 +167,81 @@ After the search completes, launch a full training run with the winning hyperpar
 python scripts/train_clm.py outputs/hpo/best_args.json
 ```
 
+### Extreme stress test — push the HPU to its limits
+
+Use the `--stress` flag to activate an aggressive search space designed to saturate HPU memory, tensor engines, and the compute pipeline simultaneously.
+
+**What changes in stress mode**
+
+| Parameter | Standard | Stress |
+|---|---|---|
+| `per_device_train_batch_size` | 4 / 8 / 16 | 16 / 32 / 64 |
+| `gradient_accumulation_steps` | — (fixed 1) | 1 / 2 / 4 (eff. batch up to 256) |
+| `num_train_epochs` | 1 – 3 | 2 – 5 |
+| `learning_rate` | 1e-5 – 5e-4 | 1e-5 – 1e-3 |
+| `gradient_checkpointing` | off | **on** |
+| `dataloader_num_workers` | 0 | 4 |
+| `throughput_warmup_steps` | 3 | 5 |
+
+**Option A — JSON file (recommended over SSH, stable on long runs):**
+
+First create the config file (use `python3`, not `echo` — copy-pasting `echo` through SSH inserts invisible characters that break JSON):
+
+```bash
+python3 -c "import json; json.dump({'model_name_or_path':'gpt2-medium','dataset_name':'wikitext','dataset_config_name':'wikitext-103-raw-v1','n_trials':12,'max_train_samples':10000,'max_eval_samples':2000,'block_size':1024,'gaudi_config_name':'Habana/gpt2','output_dir':'./outputs/hpo_stress','stress':True},open('stress_hpo_args.json','w'),indent=2); print('OK')"
+```
+
+Then run:
+
+```bash
+python scripts/hpo_clm.py stress_hpo_args.json
+```
+
+**Option B — single-line command:**
+
+```bash
+python scripts/hpo_clm.py --model_name_or_path gpt2-medium --dataset_name wikitext --dataset_config_name wikitext-103-raw-v1 --n_trials 12 --max_train_samples 10000 --max_eval_samples 2000 --block_size 1024 --gaudi_config_name Habana/gpt2 --stress
+```
+
+**Why each flag maximises HPU load**
+
+| Flag | Effect |
+|---|---|
+| `gpt2-medium` | 345 M parameters vs 82 M for distilgpt2 — ~4× more compute per step |
+| `wikitext-103-raw-v1` | 100× more text than wikitext-2; no artificial sample cap needed |
+| `--block_size 1024` | Full context window of GPT-2; each token attends to 1024 positions |
+| `--max_train_samples 10000` | 5× the default; more gradient steps per trial |
+| `--n_trials 12` | 2× the default; 12 full training runs back-to-back |
+| `--stress` | Enables large batches, gradient accumulation, gradient checkpointing |
+
+**Expected `hl-smi` readings during this run**
+
+- AIP-Util: sustained 90–100% on at least one card
+- Memory: 40–80 GB used (out of 96 GB) per card, depending on the batch/accum trial sampled
+- Temperature: rises noticeably — this is the intended behaviour of a stress test
+
 ---
 
 ## 8. Verify the HPU is being used
 
-Open a second terminal on the server (outside the container) and run:
+Open a **new terminal on your Mac**, SSH into the server (do **not** enter the container), and run:
 
 ```bash
+ssh wizeline@192.168.1.11
 watch -n 2 sudo hl-smi
 ```
+
+> **Note:** use `-n` (interval in seconds), not `-l`. The command refreshes every 2 seconds.
+
+### What to look for in `hl-smi`
+
+| Field | Idle | Normal training | Stress test |
+|---|---|---|---|
+| AIP-Util | 0% | > 0% | 90–100% |
+| Memory used | ~0 MiB | > 768 MiB | 40–80 GB |
+| Temperature | ~30°C | ~60°C | up to ~85°C |
+
+If AIP-Util stays at 0% the HPU is not being used — check the training logs for errors.
 
 ### Signs that training or HPO is working
 
@@ -204,9 +262,7 @@ watch -n 2 sudo hl-smi
    {'loss': 3.71, 'epoch': 0.10}
    ```
 
-4. **`hl-smi` shows AIP-Util > 0% and memory > 768 MiB** on at least one card.
-
-5. **HPO summary at the end:**
+4. **HPO summary at the end:**
    ```
    Best eval_loss : 3.1200
    Best perplexity: 22.65

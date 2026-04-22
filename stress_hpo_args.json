@@ -1,0 +1,12 @@
+{
+  "model_name_or_path": "gpt2-medium",
+  "dataset_name": "wikitext",
+  "dataset_config_name": "wikitext-103-raw-v1",
+  "n_trials": 12,
+  "max_train_samples": 10000,
+  "max_eval_samples": 2000,
+  "block_size": 1024,
+  "gaudi_config_name": "Habana/gpt2",
+  "output_dir": "./outputs/hpo_stress",
+  "stress": true
+}

@@ -45,6 +45,7 @@ import json
 import logging
 import math
 import os
+import sys
 from itertools import chain
 
 import datasets
@@ -96,6 +97,31 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--hf_token", default=os.environ.get("HF_TOKEN"),
                    help="HuggingFace token for gated models.")
+    p.add_argument(
+        "--stress", action="store_true",
+        help=(
+            "Extreme stress mode: expands the search space to larger batch sizes "
+            "(16/32/64), gradient accumulation steps (1/2/4), more epochs (2–5), "
+            "wider LR range (1e-5–1e-3), and enables gradient checkpointing. "
+            "Pair with --block_size 1024 --max_train_samples 10000 and a larger "
+            "model such as gpt2-medium to push the HPU to its limits."
+        ),
+    )
+
+    # Support passing a JSON config file instead of CLI flags:
+    #   python scripts/hpo_clm.py stress_hpo_args.json
+    if len(sys.argv) == 2 and sys.argv[1].endswith(".json"):
+        with open(os.path.abspath(sys.argv[1])) as f:
+            cfg = json.load(f)
+        argv = []
+        for k, v in cfg.items():
+            if isinstance(v, bool):
+                if v:
+                    argv.append(f"--{k}")   # store_true flag
+            else:
+                argv.extend([f"--{k}", str(v)])
+        return p.parse_args(argv)
+
     return p.parse_args()
 
 
@@ -184,6 +210,35 @@ def hp_space(trial) -> dict:
     }
 
 
+def hp_space_stress(trial) -> dict:
+    """Aggressive search space for extreme HPU stress testing.
+
+    Differences from the standard space
+    ------------------------------------
+    * per_device_train_batch_size: 16 / 32 / 64  (vs 4 / 8 / 16)
+      Fills HPU HBM and saturates tensor-engine lanes.
+    * gradient_accumulation_steps: 1 / 2 / 4
+      Effective batch size can reach 64 × 4 = 256 tokens/step.
+    * num_train_epochs: 2–5  (vs 1–3)
+      Longer trials, more sustained HPU load.
+    * learning_rate: 1e-5 → 1e-3  (vs 1e-5 → 5e-4)
+      Wider range to stress the optimiser dynamics.
+    * weight_decay / warmup_ratio: wider ranges.
+    """
+    return {
+        "learning_rate": trial.suggest_float("learning_rate", 1e-5, 1e-3, log=True),
+        "weight_decay": trial.suggest_float("weight_decay", 0.0, 0.3),
+        "warmup_ratio": trial.suggest_float("warmup_ratio", 0.0, 0.3),
+        "num_train_epochs": trial.suggest_int("num_train_epochs", 2, 5),
+        "per_device_train_batch_size": trial.suggest_categorical(
+            "per_device_train_batch_size", [16, 32, 64]
+        ),
+        "gradient_accumulation_steps": trial.suggest_categorical(
+            "gradient_accumulation_steps", [1, 2, 4]
+        ),
+    }
+
+
 def compute_objective(metrics: dict) -> float:
     """Minimise evaluation loss (lower perplexity = better model)."""
     return metrics["eval_loss"]
@@ -246,6 +301,16 @@ def main():
     set_seed(args.seed)
     os.makedirs(args.output_dir, exist_ok=True)
 
+    if args.stress:
+        logger.info("=" * 60)
+        logger.info("*** EXTREME STRESS MODE ACTIVATED ***")
+        logger.info("  Batch sizes   : 16 / 32 / 64")
+        logger.info("  Grad accum    : 1 / 2 / 4  (eff. batch up to 256)")
+        logger.info("  Epochs range  : 2 – 5")
+        logger.info("  Grad checkpoint: ON  (trades compute for memory)")
+        logger.info("  LR range      : 1e-5 – 1e-3")
+        logger.info("=" * 60)
+
     logger.info("=== Intel Gaudi HPO — Causal LM ===")
     logger.info("Model : %s", args.model_name_or_path)
     logger.info("Dataset: %s / %s", args.dataset_name, args.dataset_config_name)
@@ -277,7 +342,7 @@ def main():
         use_lazy_mode=True,       # lazy mode: HPU builds cached graph recipes
         gaudi_config_name=args.gaudi_config_name,
         bf16=True,                # bfloat16 — native precision on HL-225
-        throughput_warmup_steps=3,  # skip graph-compilation steps in throughput calc
+        throughput_warmup_steps=5 if args.stress else 3,
         # --- Logging --------------------------------------------------
         logging_steps=20,
         eval_strategy="epoch",
@@ -286,6 +351,9 @@ def main():
         disable_tqdm=False,
         report_to="none",         # disable wandb/tensorboard during search
         seed=args.seed,
+        # --- Stress-mode overrides -------------------------------------
+        gradient_checkpointing=args.stress,
+        dataloader_num_workers=4 if args.stress else 0,
     )
 
     compute_metrics, preprocess_logits = build_compute_metrics()
@@ -307,8 +375,11 @@ def main():
     # ------------------------------------------------------------------
     logger.info("Starting hyperparameter search (%d trials) …", args.n_trials)
 
+    active_hp_space = hp_space_stress if args.stress else hp_space
+    logger.info("Search space: %s", "STRESS (extreme)" if args.stress else "standard")
+
     best = trainer.hyperparameter_search(
-        hp_space=hp_space,
+        hp_space=active_hp_space,
         compute_objective=compute_objective,
         n_trials=args.n_trials,
         direction="minimize",   # minimise eval_loss
