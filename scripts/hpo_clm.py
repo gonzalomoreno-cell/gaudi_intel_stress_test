@@ -215,10 +215,11 @@ def hp_space_stress(trial) -> dict:
 
     Differences from the standard space
     ------------------------------------
-    * per_device_train_batch_size: 16 / 32 / 64  (vs 4 / 8 / 16)
-      Fills HPU HBM and saturates tensor-engine lanes.
-    * gradient_accumulation_steps: 1 / 2 / 4
-      Effective batch size can reach 64 × 4 = 256 tokens/step.
+    * per_device_train_batch_size: 4 / 8 / 16  — 32+ OOMs on gpt2-medium with
+      block_size=1024 because the attention matrix alone is 1 GB/layer × 24 layers.
+      16 is the validated maximum for this config.
+    * gradient_accumulation_steps: 2 / 4 / 8
+      Effective batch size up to 16 × 8 = 128 — aggressive without OOM.
     * num_train_epochs: 2–5  (vs 1–3)
       Longer trials, more sustained HPU load.
     * learning_rate: 1e-5 → 1e-3  (vs 1e-5 → 5e-4)
@@ -230,11 +231,14 @@ def hp_space_stress(trial) -> dict:
         "weight_decay": trial.suggest_float("weight_decay", 0.0, 0.3),
         "warmup_ratio": trial.suggest_float("warmup_ratio", 0.0, 0.3),
         "num_train_epochs": trial.suggest_int("num_train_epochs", 2, 5),
+        # 16 is the HBM-safe ceiling for gpt2-medium + block_size=1024 on HL-225.
+        # batch=32 allocates ~1 GB/layer for attention → OOM with 24 layers.
         "per_device_train_batch_size": trial.suggest_categorical(
-            "per_device_train_batch_size", [16, 32, 64]
+            "per_device_train_batch_size", [4, 8, 16]
         ),
+        # Use larger grad-accum steps to compensate: eff. batch up to 128.
         "gradient_accumulation_steps": trial.suggest_categorical(
-            "gradient_accumulation_steps", [1, 2, 4]
+            "gradient_accumulation_steps", [2, 4, 8]
         ),
     }
 
@@ -382,8 +386,9 @@ def main():
         hp_space=active_hp_space,
         compute_objective=compute_objective,
         n_trials=args.n_trials,
-        direction="minimize",   # minimise eval_loss
+        direction="minimize",       # minimise eval_loss
         backend="optuna",
+        gc_after_trial=True,        # force GC + HBM release between trials
     )
 
     # ------------------------------------------------------------------

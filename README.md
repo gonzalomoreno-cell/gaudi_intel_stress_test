@@ -175,13 +175,16 @@ Use the `--stress` flag to activate an aggressive search space designed to satur
 
 | Parameter | Standard | Stress |
 |---|---|---|
-| `per_device_train_batch_size` | 4 / 8 / 16 | 16 / 32 / 64 |
-| `gradient_accumulation_steps` | — (fixed 1) | 1 / 2 / 4 (eff. batch up to 256) |
+| `per_device_train_batch_size` | 4 / 8 / 16 | 4 / 8 / 16 |
+| `gradient_accumulation_steps` | — (fixed 1) | 2 / 4 / 8 (eff. batch up to 128) |
 | `num_train_epochs` | 1 – 3 | 2 – 5 |
 | `learning_rate` | 1e-5 – 5e-4 | 1e-5 – 1e-3 |
 | `gradient_checkpointing` | off | **on** |
 | `dataloader_num_workers` | 0 | 4 |
 | `throughput_warmup_steps` | 3 | 5 |
+| `gc_after_trial` | off | **on** (flushes HBM between trials) |
+
+> **HBM ceiling**: `batch_size=32` with `block_size=1024` and gpt2-medium allocates ~1 GB per attention layer × 24 layers = ~24 GB for attention tensors alone, which exhausts the allocator. 16 is the validated safe maximum for this configuration on the HL-225.
 
 **Option A — JSON file (recommended over SSH, stable on long runs):**
 
